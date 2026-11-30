@@ -5,7 +5,7 @@ Misskey を小さなサーバーで動かすための**ランタイム最適化�
 重ねた派生イメージを作ります。Misskey 本体の再ビルドは不要で、`docker build` で適用できます。
 
 - 発端は ARM Cortex-A55 搭載 NAS（QNAP TS-233, 2GB RAM）向けの最適化。2026-10-25 に VPS（09ubuntu, 2 vCPU / 7.4GB）へ移管し、現在も同じ思想（1 イベントループ・少メモリ・連合を止めない）で運用しています
-- 現行の稼働イメージ: `misskey/misskey:2026.11.0-a55v19-tr`（smb-chan.dev）
+- 現行の稼働イメージ: `misskey/misskey:2026.11.0-a55v20-tr`（smb-chan.dev）
 - `patch-built.mjs` を含むすべてのパッチは**fail-closed**: ビルド済み JS のパターンが一つでも見つからなければビルドが失敗する。ベースイメージのバンドル形が変わったことが、起動後のSyntaxErrorではなくビルド時に分かる
 - 2026.11.0 は rolldown 製のバンドルで `bcryptjs` / `blurhash` がチャンク内に埋め込まれているため、`node_modules` を差し替えても動いているサーバーは変わらない。パッチはビルド済み JS と sharp の実体を直接書き換える
 
@@ -22,6 +22,7 @@ Misskey を小さなサーバーで動かすための**ランタイム最適化�
 | `Dockerfile.v17` | + `patch-vue-tg.mjs`（Vue 3.5.44 のネスト TransitionGroup でタイムラインが真っ白になる crash 修正） |
 | `Dockerfile.v18` | + 翻訳 CW バーの null children → comment vnode 修正。チャンク接頭辞 `A55v18CWx` に改名して immutable キャッシュを強制再取得。NodeInfo `2026.11.0-A55.13` |
 | `Dockerfile.v19` | + `patch-mfm-guard.mjs`（MFM レンダリング DoS のクライアント側ガード）。接頭辞 `A55v19MGx`。NodeInfo `2026.11.0-A55.14` |
+| `Dockerfile.v20` | + `patch-frontend-version.mjs`（クライアント・embed・Service Worker にフォーク版バージョン `2026.11.0+MisskeyA55` を焼き込み、ロケール JSON を新バージョン名でも提供）。NodeInfo `2026.11.0+MisskeyA55`。接頭辞 `A55v20VAx` |
 
 2026.11.0 は `packages/backend/scripts/compile_config.js` が削除され、公式 CMD が
 `node scripts/start.mjs --migrate` に変わったため、起動コマンドは compose 側で明示しています。
@@ -55,7 +56,7 @@ Misskey を小さなサーバーで動かすための**ランタイム最適化�
 
 ## 連合先への表示
 
-NodeInfo の `software.name` は `misskey` 固定（名前を変えると相手が Misskey として扱わなくなる）で、バージョンだけ `2026.11.0-A55.14` にします。semver のプレリリース表記なので比較上は `2026.11.0` より前になります。Misskey は相手のバージョン文字列では機能を切り替えず、配送を止めるのは管理画面で指定したソフトとバージョン範囲に一致したときだけです。相手は NodeInfo をキャッシュするため、表示は相手が次に取りに来た後に切り替わります。
+NodeInfo の `software.name` は `misskey` 固定（名前を変えると相手が Misskey として扱わなくなる）で、バージョンは `2026.11.0+MisskeyA55`（v20 以降）。semver の**ビルドメタデータ**表記で、比較上は `2026.11.0` と同等になる（v19 までの `-A55.14` プレリリースは実際のリリースより前と解釈されるため、v20 でこちらに移行した）。Misskey は相手のバージョン文字列では機能を切り替えず、配送を止めるのは管理画面で指定したソフトとバージョン範囲に一致したときだけです。相手は NodeInfo をキャッシュするため、表示は相手が次に取りに来た後に切り替わります。
 
 ## リモート媒体のリンクスルー
 
@@ -105,6 +106,18 @@ MFM の描画コストはノート本文の文字数でなく AST の展開に�
 
 `skin/smbchan-skin-v2.css` を `built/_frontend_vite_/assets/` に置き、HTML に link タグを差し込むデータのみのパッチ（`patch-skin.mjs`）。
 
+## フォークバージョンの表示 (v20)
+
+バックエンド（NodeInfo・`/api/meta`・User-Agent）は `built/meta.json` のバージョン
+`2026.11.0+MisskeyA55` を返すが、クライアント側はビルド時に焼き込まれた生の
+`2026.11.0` 定数を持つ（概要ページ・初期表示の「Misskey v2026.11.0」など）。
+`patch-frontend-version.mjs` はこの定数をすべて置き換える:
+
+- `_frontend_vite_`（290 箇所: 概要・Welcome・更新モーダル・テーマキャッシュ判定・analytics ほか）、`_frontend_embed_vite_`（29 箇所）、`_sw_dist_/sw.js`（4 箇所: キャッシュ名・ロケール取得・通知本文）
+- **ロケール JSON の複製**: クライアントと SW は `/assets/locales/<lang>.<version>.json` をバージョン付き URL で取得するため、`xx-YY.2026.11.0+MisskeyA55.json` を同内容で追加する（旧名は残す）。静的配信（@fastify/static）はパス内の `+` をそのまま扱える
+- 置換は fail-closed（件数の下限チェック・全ファイル構文チェック）。`2026.11.0+MisskeyA55` は semver ビルドメタデータなので、クライアント内のバージョン比較（更新バナー等）でも `2026.11.0` と同等に扱われる
+- チャンク接頭辞は `A55v20VAx` に改名され、全コンテンツパッチ適用後にリネームする（v20 でリネームを最後に移した）ため、公開チャンクは全パッチ済み
+
 ## 検索 (Meilisearch)
 
 `default.yml` で `fulltextSearch.provider: meilisearch` を有効にしている（v16 以降の構成）。
@@ -132,7 +145,7 @@ VPS 上でビルドする（`@node-rs/bcrypt` のネイティブバイナリは�
 
 ```sh
 cd /opt/Misskey-A55
-docker build -f Dockerfile.v19 -t misskey/misskey:2026.11.0-a55v19-tr .
+docker build -f Dockerfile.v20 -t misskey/misskey:2026.11.0-a55v20-tr .
 # compose.yml の image を新タグにして docker compose up -d web queue
 ```
 
@@ -142,7 +155,7 @@ docker build -f Dockerfile.v19 -t misskey/misskey:2026.11.0-a55v19-tr .
 ## 注意事項
 
 - ベースイメージ（`FROM misskey/misskey:2026.11.0`）を上げたら対応する `Dockerfile.vXX` を更新して再ビルドする。バンドルの形が変わるとパッチが fail-closed で止まる
-- フロントエンドのパッチではチャンク接頭辞の改名（`A55v18CWx`, `A55v19MGx`…）で immutable キャッシュ（`max-age=2592000`）を確実に無効化する。改名したら Cloudflare のキャッシュ削除＋端末のスーパーリロード（Ctrl+Shift+R）も案内する
+- フロントエンドのパッチではチャンク接頭辞の改名（`A55v18CWx`, `A55v19MGx`, `A55v20VAx`…）で immutable キャッシュ（`max-age=2592000`）を確実に無効化する。改名したら Cloudflare のキャッシュ削除＋端末のスーパーリロード（Ctrl+Shift+R）も案内する
 - `clusterLimit` は 1 のまま。ワーカーを増やすと常駐メモリが倍になり、ガードの単一イベントループ前提が崩れる
 - ガードは単一イベントループ設計を前提としている。クラスタリングの有効化やジョブ並列の大幅引き上げはしない
 
