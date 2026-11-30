@@ -1,248 +1,154 @@
 # Misskey-A55
 
-Misskey 2026.10.0 を ARM Cortex-A55 搭載 NAS（QNAP TS-233, 2GB RAM）で動かすための
-**ランタイム最適化レイヤー**です。公式イメージ `misskey/misskey:2026.10.0` の上に
-薄いパッチを重ねた派生イメージを作ります。Misskey 本体の再ビルドは不要で、
-NAS 上の `docker build` で適用できます。
+Misskey を小さなサーバーで動かすための**ランタイム最適化レイヤー**です。
+公式イメージ `misskey/misskey:2026.11.0` の上に、ビルド済みバンドルへの薄いパッチを
+重ねた派生イメージを作ります。Misskey 本体の再ビルドは不要で、`docker build` で適用できます。
 
-2026.10.0 の本番バンドルは rolldown が `bcryptjs` と `blurhash` をチャンク内に
-埋め込んでいます。`node_modules` を差し替えても、動いているサーバーの処理は
-変わりません。`patch-built.mjs` はビルド済み JS と sharp の実体を直接書き換えます。
-パターンが一つでも見つからない場合、ビルドは失敗します。
+- 発端は ARM Cortex-A55 搭載 NAS（QNAP TS-233, 2GB RAM）向けの最適化。2026-10-25 に VPS（09ubuntu, 2 vCPU / 7.4GB）へ移管し、現在も同じ思想（1 イベントループ・少メモリ・連合を止めない）で運用しています
+- 現行の稼働イメージ: `misskey/misskey:2026.11.0-a55v19-tr`（smb-chan.dev）
+- `patch-built.mjs` を含むすべてのパッチは**fail-closed**: ビルド済み JS のパターンが一つでも見つからなければビルドが失敗する。ベースイメージのバンドル形が変わったことが、起動後のSyntaxErrorではなくビルド時に分かる
+- 2026.11.0 は rolldown 製のバンドルで `bcryptjs` / `blurhash` がチャンク内に埋め込まれているため、`node_modules` を差し替えても動いているサーバーは変わらない。パッチはビルド済み JS と sharp の実体を直接書き換える
+
+## イメージチェーン
+
+`Dockerfile.vXX` は各バージョンの内容をヘッダーコメントに記録し、新しいものは古いものの上に差分だけを重ねます。
+
+| ファイル | 内容 |
+|---|---|
+| `Dockerfile` | 2026.10.0 時代のランタイム最適化（歴史的経緯） |
+| `Dockerfile.tr` | `a55v11` の上に A55-TR 自動翻訳だけを重ねたもの（v12 以降は本流に統合） |
+| `Dockerfile.v15` | 2026.11.0 基板への移行 + A55-TR 自動翻訳 |
+| `Dockerfile.v16` | + A55-MFM（MFM アシスト）、A55-spam（スパムスコアリング） |
+| `Dockerfile.v17` | + `patch-vue-tg.mjs`（Vue 3.5.44 のネスト TransitionGroup でタイムラインが真っ白になる crash 修正） |
+| `Dockerfile.v18` | + 翻訳 CW バーの null children → comment vnode 修正。チャンク接頭辞 `A55v18CWx` に改名して immutable キャッシュを強制再取得。NodeInfo `2026.11.0-A55.13` |
+| `Dockerfile.v19` | + `patch-mfm-guard.mjs`（MFM レンダリング DoS のクライアント側ガード）。接頭辞 `A55v19MGx`。NodeInfo `2026.11.0-A55.14` |
+
+2026.11.0 は `packages/backend/scripts/compile_config.js` が削除され、公式 CMD が
+`node scripts/start.mjs --migrate` に変わったため、起動コマンドは compose 側で明示しています。
 
 ## 最適化
 
 | 対象 | 内容 |
 |---|---|
-| パスワード | バンドルされた bcryptjs の `hash` / `compare` を `@node-rs/bcrypt`（arm64 ネイティブ）に付け替える。既存の `$2b$` ハッシュはそのまま検証できる |
+| パスワード | バンドルされた bcryptjs の `hash` / `compare` を `@node-rs/bcrypt`（ネイティブ）に付け替える。既存の `$2b$` ハッシュはそのまま検証できる。ビルド時に salt 再利用・検証失敗をテストし、落ちたらビルド失敗 |
 | blurhash | `getBlurhash` が sharp で元画像を展開する前に固定プレースホルダを返す。アップロードとリモートファイル取り込みで libvips のデコードが走らない |
-| sharp | `cache(false)` と `concurrency(1)`。公式イメージは jemalloc を使うため、sharp は既定だと 4 スレッドと 50MB の操作キャッシュを持つ |
-| メモリキャッシュ | `MemoryKVCache` の件数上限を 2048 にする。公開鍵と絵文字は TTL が 12 時間で、件数の天井が無いとヒープが膨らむ。あふれた分は DB から読み直す |
-| ジョブ | 未設定時の並列を配送 2・受信 1・関係 2、レートを 4/秒・2/秒・4/秒、リトライを 4 回にする。**`default.yml` の値はこちらより優先される**（v3 で本番の 16/4 を 2/1 に戻した） |
+| sharp | `cache(false)` と `concurrency(1)` |
+| メモリキャッシュ | `MemoryKVCache` の件数上限を 2048 にする。公開鍵と絵文字は TTL 12 時間で件数の天井が無いとヒープが膨らむ。あふれた分は DB から読み直す |
+| ジョブ | 未設定時のフォールバックを VPS 向けの値にする。**`default.yml` の明示値が優先される** |
 | HTTP エージェント | 配送ソケットの下限を 256 から 8 にする |
-| サーバーメトリクス | 「サーバーメトリクス」ウィジェットのデータをログインユーザー限定にする。`serverStats` チャンネルを `requireCredential` 化し、`server-info` は匿名リクエストにプレースホルダ(`?`/`0`)を返す。ウィジェットのラベル取得(`misskeyApiGet`)だけトークン付きに書き換える。さらに2秒周期の収集（`ServerStatsService`）を `systeminformation` のサブシェル起動（`lsblk`/`ip` 等で毎回約1.2秒消費）から `/proc/meminfo`・`/proc/net/dev`・`/proc/diskstats` の直接読み取り（0.3ms以下・子プロセス0）に置き換える |
-| ActivityPub | 応答の `max-age` を 30→300 秒、180→1800 秒にする。HTML の外枠と WebFinger も同じ秒数になる。`300` と `31536000` は変えない。Cloudflare の Cache Rule がこれを尊重するとクローラが NAS に届かない |
-| 連合先の表示 | NodeInfo のバージョンを `2026.10.0-A55.4` にする。名前は `misskey` のままなので、相手の画面は `misskey 2026.10.0-A55.4` になる |
-| 未知アカウントの Delete（v2.1） | オブジェクトがアクター自身の URI（文字列でも埋め込みでも）で、そのユーザーが DB に無い Delete は取得も登録もしない。ノート削除は従来どおり |
-| アカウント削除（v2.1） | ノートは 20 件ずつ、ファイルは 8 件ずつ消し、チャンクの間に 40ms 空ける。リンク行は SQL 一括削除。実ファイルだけ `deleteFileSync` |
-| リンクの `/files/`（v2.1） | `isLink` のアクセスキーはリモート URI へ 302 する。種別判定のためのダウンロードをしない。キャッシュ済み実ファイルはそのまま配信 |
-| リモート媒体（v2） | `uploadFromUrl` のリンク（`isLink`）経路でダウンロード自体をやめ、URL からファイル名・種別・md5 代用値を合成する。既知の URI は DB 参照だけで返す。ローカル投稿と既存キャッシュは従来どおり |
-| jemalloc（v2） | `MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:2`。解放済みページの残留を減らし、768MB 制限の cgroup 圧迫を下げる |
-| ピン留め解決（v3） | リモートの `featured`（プロフィールピン）は取得しない。ピンは最大 5 ノート＋添付の再帰解決になるため、Person 更新から外す |
-| フォロー収集（v3） | `following` / `followers` コレクションの公開判定 HTTP をしない。プロフィール上は非公開扱い。フォロー自体は従来どおり |
-| インスタンス見た目（v3） | 連合先メタデータは NodeInfo だけ取る。HTML・manifest・favicon の HEAD はしない。ソフト名と版は残る |
-| Webhook 並列（v3） | ユーザー webhook 64→2、システム webhook 16→1。ジョブは同じイベントループ |
-| 外向き IPv4（v3） | `outgoingAddressFamily: ipv4` と `--dns-result-order=ipv4first`。QNAP で死にがちな IPv6 待ちを避ける |
-| libuv（v3） | `UV_THREADPOOL_SIZE=2`。DNS/fs が 4 コアを postgres と取り合うのを抑える |
-| ロール分離＆直接起動 | `web`（`MK_DISABLE_CLUSTERING=1`, `MK_ONLY_SERVER=1`, `cpuset: "0-2"`）と `queue`（`MK_DISABLE_CLUSTERING=1`, `MK_ONLY_QUEUE=1`, `MK_NO_DAEMONS=1`, `cpuset: "3"`）に分離し、`pnpm` ラッパーを介さず `exec node` で1コンテナ1プロセス化する |
-| 同一ユーザー通知の折りたたみ | 短時間（30分以内）に同一ユーザーから連続して届いたリアクション・リノート・フォロー系の通知を自動で1枠に束ね、「`▼ <ユーザー名> からの通知をさらに N 件表示`」ボタンで開閉できるようにする（返信・メンション・引用は折りたたまず常時表示。WebSocketリアルタイム受信にも対応） |
+| サーバーメトリクス | `serverStats` チャンネルを `requireCredential` 化し、`server-info` は匿名リクエストにプレースホルダ(`?`/`0`)を返す。2 秒周期の `systeminformation` サブシェル起動（毎回約1.2秒）を `/proc/*` 直読み（0.3ms以下・子プロセス0）に置き換える |
+| ActivityPub | 応答の `max-age` を 30→300 秒、180→1800 秒にする。`300` と `31536000` は変えない |
+| 未知アカウントの Delete | オブジェクトがアクター自身の URI で、そのユーザーが DB に無い Delete は取得も登録もしない。ノート削除は従来どおり |
+| アカウント削除 | ノート 20 件ずつ・ファイル 8 件ずつ、チャンク間に 40ms 空ける。一括 DELETE がイベントループを埋めてガードに殺されるのを防ぐ |
+| リンクの `/files/` | `isLink` のアクセスキーはリモート URI へ 302 する。種別判定のためのダウンロードをしない |
+| リモート媒体 | リンクスルー運用（後述）。`uploadFromUrl` の既知 URI は DB 参照だけで返す |
+| jemalloc | `MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:2`。解放済みページの残留を減らし cgroup 圧迫を下げる |
+| ピン留め解決 | リモートの `featured`（プロフィールピン）を取得しない |
+| フォロー収集 | `following` / `followers` コレクションの公開判定 HTTP をしない |
+| 連合先の見た目 | 連合先メタデータは NodeInfo だけ取る。HTML・manifest・favicon の HEAD はしない |
+| 外向き IPv4 | `outgoingAddressFamily: ipv4` と `--dns-result-order=ipv4first` |
+| libuv | `UV_THREADPOOL_SIZE=4` |
+| 通知の折りたたみ | 30 分以内の同一ユーザー連続通知（リアクション・リノート・フォロー系）を1枠に束ね、「さらに N 件表示」で開閉。返信・メンション・引用は折りたたまない。WebSocket 受信にも対応 |
+| web / queue 分離 | `MK_DISABLE_CLUSTERING=1` で web と queue を1コンテナ1プロセス化し、`pnpm` ラッパーを介さず `node scripts/start.mjs` で直接起動。`--require a55-guard.cjs` でイベントループ監視を仕込む（`example/compose.yml` 参照） |
 
 プレースホルダは中性色の固定 blurhash です。投稿画像のぼかしプレビューの色は元画像を反映しません。
 
-## リモート媒体のリンクスルー（v2）
+## 連合先への表示
 
-2026-10-12 の夜間、連合ピークでワーカーが 195 秒周期（ガードの猶予 150 秒 + 停滞判定 45 秒）
-で停止・再 fork を繰り返した事件の原因は、`cacheRemoteFiles` / `cacheRemoteSensitiveFiles` /
-`proxyRemoteFiles` が全部オンで、misskey.io 等から流れる画像を**毎回 NAS がダウンロードして
-sharp でサムネイル生成**していたことでした（このときの DB 状態: リモート由来 2,776 件・3.2GB）。
+NodeInfo の `software.name` は `misskey` 固定（名前を変えると相手が Misskey として扱わなくなる）で、バージョンだけ `2026.11.0-A55.14` にします。semver のプレリリース表記なので比較上は `2026.11.0` より前になります。Misskey は相手のバージョン文字列では機能を切り替えず、配送を止めるのは管理画面で指定したソフトとバージョン範囲に一致したときだけです。相手は NodeInfo をキャッシュするため、表示は相手が次に取りに来た後に切り替わります。
 
-v2 は運用を「リンクスルー」に切り替えます。DB の `meta` で次の 3 フラグを false にすると、
-新しいリモートファイルは `isLink` で登録され、sharp もサムネイルも走りません。
+## リモート媒体のリンクスルー
+
+`meta` の次の 3 フラグを false にすると、新しいリモートファイルは `isLink` で登録され、
+ダウンロードも sharp も走りません。
 
 ```sql
 update meta set "cacheRemoteFiles" = false, "proxyRemoteFiles" = false,
                  "cacheRemoteSensitiveFiles" = false;
 ```
 
-`patch-built.mjs` はそのリンク経路からさらにネットワーク取得を消します:
+`patch-built.mjs` はリンク経路からさらにネットワーク取得を消します:
 
-- **既知 URI の高速返却**: `uploadFromUrl` の先頭で `drive_file` を `uri` / `url` で検索し、
-  登録済みならダウンロードなしで返す。プロフィール更新（`Update(Person)`）の連打はここで
-  全部 DB ヒットになる
-- **リンクの完全スキップ**: `isLink` のとき `downloadUrl` を呼ばず、URL の拡張子から
-  `type` を、URL 文字列のハッシュから md5 代用値（`a55` + 16進 16 桁 + 0 埋め = 32 桁）を
-  合成する。`addFile` 側も `getFileInfo`（実ファイル読み取り）をリンク時にスキップする。
-  2つのパッチは組でバージョンされている —— 片方だけだと空の一時ファイルの md5
-  （`d41d8cd9...`）が全リンクファイルで同一になり、ハッシュ重複排除が誤ヒットする
+- **既知 URI の高速返却**: `uploadFromUrl` の先頭で `drive_file` を `uri` / `url` で検索し、登録済みならダウンロードなしで返す
+- **リンクの完全スキップ**: `isLink` のとき `downloadUrl` を呼ばず、URL の拡張子から `type` を、URL 文字列のハッシュから md5 代用値を合成する。`addFile` 側も `getFileInfo` をリンク時にスキップする。2つのパッチは組でバージョンされている
 
-既存のキャッシュ済みファイル（webpublic/thumbnail 付き）はそのまま配信を続けます。
-ローカルユーザーのアップロードは従来どおりフルパイプラインで処理されます。
+トレードオフ: 新しいリモート画像は閲覧時に相手サーバーの CDN から直接読む。相手が消した画像は過去ノートで表示できなくなる。ロールバックは 3 フラグを true に戻すだけ（即時・可逆）。
 
-トレードオフ: 新しいリモート画像は閲覧時に相手サーバー（misskey.io なら R2 の CDN）から
-直接読む。相手が消した画像は過去ノートで表示できなくなる。拡張子の無い URL は
-`application/octet-stream` になり、画像としてインライン表示されないことがある。
+## A55-TR: 自動翻訳
 
-ロールバックは 3 フラグを true に戻すだけ（即時・可逆。イメージの戻しも compose の
-タグ変更のみ）。
+韓国語ノート（public/home）が画面に入ったら本文と CW を日本語訳に差し替え、「原文を表示」で戻せる。プロバイダは OpenAI 互換 API、Postgres キャッシュ・1日上限・同時呼び出し集約・ブレーカー付き。投稿フォームから韓国語へ翻訳する下書き支援（v14）もある。
 
-## 薄い連合（v2.1）
+詳細・環境変数・デプロイ手順は [README-translate.md](README-translate.md) を参照。
 
-TS-233 は 4 コアの Cortex-A55 と 2GB で、そのうちコンテナに使えるのは約 1.25GB です。
-ワーカーは 1 本のままです。v2 で画像の sharp を止めたあとに残っていたのは、
-受信と同じループを止める仕事と、表示のたびに NAS が取りに行く経路です。
+## A55-MFM: MFM アシスト
 
-- **知らないアカウントの Delete を捨てる**。Mastodon は `object` にアクター URI の
-  文字列を入れます。2026.10.0 の早期リターンは `object` がオブジェクトのときだけ
-  動くので、知らないユーザーを取得して登録し、直後に `deleteAccount` を積んでいました。
-  アクターとオブジェクトの URI が同じで DB にユーザーが無いときは、署名検証の前に戻します。
-  ローカルにいるユーザーの削除と、ノートの Delete はそのまま処理します。
-- **削除は少しずつ**。ノート 100 件の一括 `DELETE` と、ファイルごとのチャート更新が
-  CPU を埋め、ガードが 45 秒でプロセスを殺していました。殺されたジョブは先頭から
-  やり直すので、同じ削除が繰り返されます。20 件・8 件にして間でイベントループへ戻すと、
-  心拍と受信が続き、ジョブは最後まで走ります。`isLink` でディスクに無い行は
-  `DELETE` 一回です。ディスク上のファイル（v2 以前の 3.2GB を含む）は従来の削除です。
-  リンク行のチャートは更新しません。サイズ 0 なので使用量の判定には効きません。
-- **`/files/:key` のリンクは 302**。実体の無い行へのリクエストは、種別判定のために
-  相手から一度ダウンロードしていました（sharp は走りません）。ブラウザと連合先は
-  `Cache-Control: public, max-age=86400` 付きの 302 で相手の URL へ行きます。
-  ローカル投稿と、すでに保存してあるリモートファイルは今までどおり NAS から出ます。
+翻訳エンドポイントにフックした `notes/translate` の `a55mfm` 経路で、LLM に MFM 記法を生成させ、`mfm-js` と公式の `MFM_TAGS` / `MFM_PARAMS` 一覧（2026.11.0 の `packages/frontend-shared/js/const.ts` と同一）で検証してから返す。不正な MFM は返らない。`A55_MFM=1` と API URL/キーがあるときだけ有効。日次上限 `A55_MFM_DAILY_REQ`（既定 100）。
 
-PostgreSQL は `jit=off` とパラレルクエリ無効です。重い `DELETE` の初回に JIT が
-4 コアを使うと、Node の心拍まで遅れます。データディレクトリはそのままです。
+## A55-spam: スパムスコアリング
 
-```sh
-cd Misskey-A55
-sudo docker build -t misskey/misskey:2026.10.0-a55v2.1 .
-# compose の image を 2026.10.0-a55v2.1 にしてから
-cd ../misskey && sudo docker compose up -d db web
-```
+`NoteCreateService` の `insertNote` 直後にフックする（`patch-spam.mjs`）。
 
-`db` の再作成はコマンド引数だけです。ボリュームは消しません。
-ロールバックは image を `2026.10.0-a55v2` に戻して `up -d web` です。
-Postgres の 2 フラグは v2 イメージでも有効なままにして構いません。
+- **停止・削除はしない**。判定結果は abuse_user_report の作成と、任意の Webhook 通知（`A55_SPAM_WEBHOOK_URL`）だけ
+- 安価なヒューリスティック（連投・大量メンション・新規アカウント等、スコア `A55_SPAM_HEURISTIC_MIN` 未満は除外）で事前フィルタし、通過したものだけ LLM 判定（しきい値 `A55_SPAM_THRESHOLD` 既定 0.8、日次 `A55_SPAM_DAILY_REQ` 既定 200）
+- Webhook ペイロードにはノート本文・CW を**含めない**（noteId・acct・スコア・理由・reportId のみ）。外部の通知先に本文が流れない設計
 
-## イベントループを空ける（v3）
+## MFM レンダリングガード（v19）
 
-v2.1 のあとに残っていたのは、Person 更新の付き物と、本番 `default.yml` が
-パッチのジョブ上限を上書きしていたことです。`default.yml` の値はイメージの
-フォールバックより優先されます。TS-233 では配送 2 / 受信 1 のままにしてください。
+MFM の描画コストはノート本文の文字数でなく AST の展開に比例するため、巨大・深いネストの MFM がクライアントの CPU を食い尽くす（レンダリング DoS）。`patch-mfm-guard.mjs` は共有 MFM レンダラ（`createMfmRenderer`）に2点フックする:
 
-- **ピンとコレクションを取らない**。`Update(Person)` はアバター（リンク）とプロフィール文を
-  更新する。ピン留めノート 5 件の再帰解決と、following/followers の公開判定 GET はしない。
-  リモートユーザーのピンは空のままになることがある。フォロー・アンフォロー・ノートはそのまま。
-- **連合先の HTML を取らない**。NodeInfo だけ取ればソフト名と版は出る。トップページと
-  favicon は管理画面のインスタンス一覧の見た目だけに使う。
-- **IPv4 固定**。QNAP の IPv6 は応答しないことが多く、外向き GET がタイムアウトまで
-  イベントループを占有する。`outgoingAddressFamily: ipv4` は本流の設定項目。
-- **リモートチャートと URL プレビューを止める**（`example/v3-meta.sql`）。
-  ノート1件ごとの per-user / instance チャート書き込みと、リンクカード用の HTML 取得は
-  プロトコルに不要。管理画面からいつでも戻せる。
-- **Postgres**: `autovacuum_max_workers=1`, `wal_compression=on`,
-  `idle_in_transaction_session_timeout=30s`。WAL を小さくし、止まったトランザクションを切る。
+1. **AST 入力**: パース済みノードをガード・キャッシュし、制限超過部分は簡略化する（元データは書き換えない）
+2. **ルート出力**: 簡略化したとき「重いMFMを一部簡略表示しました」の注意書きを添える（plain / nowrap 描画には出さない）
+
+ノートの「…」メニューにブラウザごとの ON/OFF 項目を追加（`patch-translate.mjs` のメニュー改造を利用）。接頭辞 `A55v19MGx` に改名して immutable キャッシュ済みブラウザに新しいランタイムを強制取得させる。
+
+## smb-chan スキン
+
+`skin/smbchan-skin-v2.css` を `built/_frontend_vite_/assets/` に置き、HTML に link タグを差し込むデータのみのパッチ（`patch-skin.mjs`）。
+
+## 検索 (Meilisearch)
+
+`default.yml` で `fulltextSearch.provider: meilisearch` を有効にしている（v16 以降の構成）。
+インデックスは `<hostname>---notes`。過去ノートは自動索引されないので、DB から
+JSONL エクスポート→ Meilisearch へ手動バックフィルする（`createdAt` はノート id の
+aidx 部から復元する必要がある）。
+
+## a55-guard: イベントループ監視
+
+`a55-guard.cjs` を `.config/` に置き、`NODE_OPTIONS` に `--require` で読み込む。
+起動から 150 秒は起動処理を見送り、その後は別スレッドがイベントループの心拍を見る。
+
+- 45 秒止まったら実行中ジョブを Redis の delayed へ退避してから、そのプロセスだけを止める。Misskey が fork し直すので HTTP は続き、受信キューが先に流れる。同じジョブが再び止めたら待ち時間を倍にして最大 1 時間まで後ろへ回す
+- **毒ジョブの断裁**: 同一ジョブの停滞が 3 回（`POISON_STRIKES`）に達したら退避せず破棄（ジョブ本体・delayed・lock を削除）
+- **起動時スイープ**: `a55:stall:*` を走査し、ストライク 3 以上を一掃
+- **イベント履歴**: 停滞・断裁・スイープの結果を `<prefix>:a55:events`（最新 100 件）に記録
 
 ```sh
-cd Misskey-A55
-sudo docker build -t misskey/misskey:2026.10.0-a55v3 .
-# compose の image を 2026.10.0-a55v3 にしてから
-cd ../misskey && sudo docker compose up -d db web
-sudo docker exec -i misskey-db psql -U misskey -d misskey < example/v3-meta.sql
+docker exec misskey-redis redis-cli lrange smb-chan.dev:a55:events 0 -1
 ```
-
-ロールバックは image を `2026.10.0-a55v2.1` に戻して `up -d web`。meta の 4 フラグは
-true に戻せばチャートとプレビューが復活する。
-
-## サーバーメトリクス（ログイン限定）
-
-ウィジェット「サーバーメトリクス」は、管理画面（コントロールパネル → パフォーマンス →
-「サーバーのマシン情報を公開する」）で公開を有効にすると、本来は**ログインしていない
-閲覧者にも**マシン名・CPU・メモリ・ディスク情報とライブ統計（2秒毎のストリーム）を
-返します。このパッチは両方をログインユーザー限定にします。
-
-- ストリーム（`serverStats` チャンネル）: `requireCredential` を true にする。匿名接続は
-  チャンネル接続ごと黙って拒否され、グラフは動かない
-- `server-info` エンドポイント: 形状は変えず、リクエストがユーザーを伴わないときは
-  公開オフ時と同じプレースホルダ（`machine:"?"`, `cores:0` …）を返す
-- ウィジェットのラベル取得だけトークン付きにする: `misskeyApiGet("server-info")` は
-  トークンを送らないため、そのままではログインユーザーにもラベルが `?` になる。
-  この1呼び出しだけ `?i=<token>` を付ける（WebSocket と同じ仕組み）
-
-有効化の手順:
-
-1. コントロールパネル → パフォーマンス →「サーバーのマシン情報を公開する」をオン
-2. `sudo docker compose restart web`（収集デーモンは起動時にフラグを見る。管理画面での
-   切り替えだけでは開始しない）
-3. ウィジェット編集で「サーバーメトリクス」を追加
-
-注意:
-
-- ジョブキューのウィジェット（`queueStats` チャンネル）は対象外
-- `admin/server-info`（管理画面のサーバー情報ページ）は元から管理者限定で、変更していない
-- **ブラウザキャッシュ**: `/vite/**.js` は `Cache-Control: max-age=2592000, immutable` で配信される。
-  本パッチは内容を同じファイル名のまま書き換えるため、パッチ前にチャンクを読み込んだブラウザは
-  旧コードを最長30日使い続ける（メモリ/ディスクの表示だけ `?`/`0` のまま）。**スーパーリロード
-  （Ctrl+Shift+R）** またはサイトデータの削除で即座に解消する。ベースイメージを更新すると
-  ファイル名のハッシュが変わり、この問題は起きない
-
-## 連合先への表示
-
-連合先は NodeInfo の `software.name` と `software.version` を並べて出します。名前は `misskey` 固定です。ここを変えると、相手がこのサーバーを Misskey として扱わなくなります。バージョンだけ `2026.10.0-A55.4` にします。
-
-サーバーは起動時に `/misskey/built/meta.json` を読み、NodeInfo と `/api/meta` と送信時の User-Agent（`Misskey/2026.10.0-A55.4 (サイトのURL)`）に使います。フロントエンドに焼き込まれた版は `2026.10.0` のままです。概要ページと、言語ファイルの URL は変わりません。
-
-`2026.10.0-A55.4` は semver のプレリリースで、比較すると `2026.10.0` より前になります。Misskey は相手のバージョン文字列では機能を切り替えません。配送を止めるのは、管理画面で指定したソフトとバージョン範囲に一致したときだけです。
-
-相手は NodeInfo をキャッシュします。表示が切り替わるのは、相手が次に取りに来たあとです。
-
-## イメージの外で足すもの
-
-`example/compose.yml` に PostgreSQL と Redis のメモリ上限を入れています。
-
-- PostgreSQL: `shared_buffers=64MB`, `max_connections=20`, `wal_compression=on`, コンテナ上限 384MB
-- Redis: `maxmemory 64mb`, `noeviction`（ジョブを LRU で捨てない）, コンテナ上限 96MB
-- Misskey: ヒープ 400MB、IPv4 DNS、`UV_THREADPOOL_SIZE=2`、コンテナ上限 768MB
-
-`example/a55.config.yml` は `default.yml` に貼るジョブ設定です。省略してもイメージ側のフォールバックが同じ値です。明示すると、あとから大きいマシンへ移したときに値の所在が分かります。
-
-Meilisearch とセンシティブ画像判定（動画の ffmpeg 解析を含む）は無効のままにしてください。
 
 ## 使い方
 
-TS-233 上でビルドしてください。`@node-rs/bcrypt` のネイティブバイナリは、ビルドした CPU 向けのものが入ります。
+VPS 上でビルドする（`@node-rs/bcrypt` のネイティブバイナリはビルドした CPU 向けのものが入る）。
 
 ```sh
-cd Misskey-A55
-sudo docker build -t misskey/misskey:2026.10.0-a55v3 .
-
-# docker-compose で image: misskey/misskey:2026.10.0-a55v3 を指定して up
+cd /opt/Misskey-A55
+docker build -f Dockerfile.v19 -t misskey/misskey:2026.11.0-a55v19-tr .
+# compose.yml の image を新タグにして docker compose up -d web queue
 ```
 
-`example/` に Misskey + PostgreSQL 18 + Redis 7 + cloudflared のテンプレートがあります。`.config` 内のパスワードは自分のものに書き換えてください。
-
-## 送受信を止めない
-
-Misskey はマスタープロセスが HTTP を出し、ワーカー 1 本が受信・配送・アカウント削除を同じイベントループで処理します。`clusterLimit` は 1 のままです。ワーカーを増やすメモリはありません。
-
-ループが同期処理で止まると、ノートの受信も配送もそこで止まります。PostgreSQL から見ると接続は `idle` / `ClientRead` のまま残り、Docker のヘルスチェックはマスターの HTTP が応答するので成功します。`entry.ts` は終了したワーカーを fork し直します。止まっているだけで終了していないワーカーは、その対象になりません。
-
-`a55-guard.cjs` を `.config/` に置き、`NODE_OPTIONS` に `--require /misskey/.config/a55-guard.cjs` を足します。起動から 150 秒は起動処理を見送り、その後は別スレッドがイベントループの心拍を見ます。45 秒止まったら、実行中のジョブを Redis の delayed へ退避してから、そのプロセスだけを止めます。Misskey がワーカーを fork し直すので HTTP は続き、受信キューが先に流れます。同じジョブが再び止めた場合は待ち時間を倍にして、最大 1 時間まで後ろへ回します。マスター自身が止まったときはそのプロセスを止め、Docker の再起動に任せます。
-
-v2 の追加:
-
-- **毒ジョブの断裁**: 同じジョブの停滞が 3 回（`POISON_STRIKES`）に達したら退避せず
-  破棄する（ジョブ本体・delayed・lock を削除）。再試行のたびにワーカーを殺す
-  再犯ジョブ（実測では inbox 1 件が 41 回）を恒久的に排除する
-- **起動時スイープ**: プロセス起動時に `a55:stall:*` を走査し、ストライク 3 以上の
-  ジョブを一掃する。滞留バックログが次回起動で自動解消される
-- **イベント履歴**: 停滞・断裁・スイープの結果を `<prefix>:a55:events`（最新 100 件）に
-  記録する。SIGKILL で stderr が失われるため、事後解析はこちらで行う
-
-```sh
-docker exec misskey-redis redis-cli lrange smb-chan.dev:a55:events 0 -1   # 履歴を見る
-```
-
-あわせてデータベースに `idle_session_timeout=120s` を置きます。結果を読み捨てた接続は、ループが生きていれば 2 分で切れ、ジョブがエラーになって次へ進みます。
-
-```sh
-cp a55-guard.cjs /path/to/misskey/.config/a55-guard.cjs
-# 既存のデータベースに一度だけ
-psql -d misskey -c "ALTER DATABASE misskey SET idle_session_timeout = '120s'"
-```
+- `.config/default.yml` と `.env`（`TRANSLATE_API_KEY` 等）は compose のマウントで供給する。キーは画面にもログにも出さない
+- `example/` に Misskey + PostgreSQL 18 + Redis 7 + Meilisearch + cloudflared のテンプレート、ジョブ設定の `a55.config.yml`、翻訳キャッシュの `translate.sql`、チャート・プレビュー無効化の `v3-meta.sql` がある。`.config` 内のパスワードは自分のものに書き換える
 
 ## 注意事項
 
-- ベースイメージのバージョン（`FROM misskey/misskey:2026.10.0`）を上げたら、`Dockerfile` を更新して再ビルドする。バンドルの形が変わると `patch-built.mjs` がパターン不一致で止まります
-- QNAP Container Station では `sudo docker build` を使うと `container-station/homes/` の権限が変わることがあります
-- `clusterLimit` は 1 のままにしてください。ワーカーを増やすと常駐メモリが倍になります
+- ベースイメージ（`FROM misskey/misskey:2026.11.0`）を上げたら対応する `Dockerfile.vXX` を更新して再ビルドする。バンドルの形が変わるとパッチが fail-closed で止まる
+- フロントエンドのパッチではチャンク接頭辞の改名（`A55v18CWx`, `A55v19MGx`…）で immutable キャッシュ（`max-age=2592000`）を確実に無効化する。改名したら Cloudflare のキャッシュ削除＋端末のスーパーリロード（Ctrl+Shift+R）も案内する
+- `clusterLimit` は 1 のまま。ワーカーを増やすと常駐メモリが倍になり、ガードの単一イベントループ前提が崩れる
+- ガードは単一イベントループ設計を前提としている。クラスタリングの有効化やジョブ並列の大幅引き上げはしない
+
+## 履歴
+
+QNAP TS-233（2GB）時代の詳細（2026.10.0 ベース、v1〜v11、リンクスルー導入の経緯等）は、このリポジトリの git 履歴（2026-10-18 までのコミット）に残っています。
 
 ## ライセンス
 
