@@ -1,0 +1,16 @@
+# smb-chan.dev auto-translation layer (A55-TR) on top of the A55 runtime image.
+# Built FROM the running a55v11 image so the A55 layers are byte-identical to
+# production; only notes/translate, meta.translatorAvailable, the note
+# composable/templates and one new module change.
+# Retargeting to a new substrate: append these steps to Dockerfile after
+# patch-skin.mjs instead (patch-translate.mjs fails closed on shape changes).
+ARG BASE=misskey/misskey:2026.10.1-a55v11
+FROM ${BASE}
+
+USER root
+COPY --chown=misskey:misskey a55-translate.js /misskey/packages/backend/built/a55-translate.js
+COPY patch-translate.mjs /tmp/a55-patch-translate.mjs
+RUN node /tmp/a55-patch-translate.mjs \
+ && rm -f /tmp/a55-patch-translate.mjs \
+ && node -e 'import("/misskey/packages/backend/built/a55-translate.js").then(m=>{if(typeof m.translateNote!=="function"||typeof m.translateDraft!=="function"||m.isKorean("안녕")!==true||m.isKorean("こんにちは")!==false)process.exit(1)})'
+USER misskey

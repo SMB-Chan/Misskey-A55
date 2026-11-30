@@ -201,9 +201,9 @@ TS-233 上でビルドしてください。`@node-rs/bcrypt` のネイティブ�
 
 ```sh
 cd Misskey-A55
-sudo docker build -t misskey/misskey:2026.10.0-a55v4 .
+sudo docker build -t misskey/misskey:2026.10.0-a55v3 .
 
-# docker-compose で image: misskey/misskey:2026.10.0-a55v4 を指定して up
+# docker-compose で image: misskey/misskey:2026.10.0-a55v3 を指定して up
 ```
 
 `example/` に Misskey + PostgreSQL 18 + Redis 7 + cloudflared のテンプレートがあります。`.config` 内のパスワードは自分のものに書き換えてください。
@@ -214,35 +214,7 @@ Misskey はマスタープロセスが HTTP を出し、ワーカー 1 本が受
 
 ループが同期処理で止まると、ノートの受信も配送もそこで止まります。PostgreSQL から見ると接続は `idle` / `ClientRead` のまま残り、Docker のヘルスチェックはマスターの HTTP が応答するので成功します。`entry.ts` は終了したワーカーを fork し直します。止まっているだけで終了していないワーカーは、その対象になりません。
 
-`a55-guard.cjs` を `.config/` に置き、`NODE_OPTIONS` に `--require /misskey/.config/a55-guard.cjs` を足します。起動から 150 秒は起動処理を見送り、その後は別スレッドがイベントループの心拍を見ます。実行中ジョブがある状態で 180 秒止まったら、ジョブを Redis の delayed へ退避してからそのプロセスだけを止めます。ジョブが無い stall は 10 分まで許します（soft-stall を `a55:events` に残す）。HTTP 専用プロセスは 5 分です。Misskey がワーカーを fork し直すので HTTP は続き、受信キューが先に流れます。同じジョブが再び止めた場合は待ち時間を倍にして、最大 1 時間まで後ろへ回します。マスター自身が止まったときはそのプロセスを止め、Docker の再起動に任せます。
-
-v5 の追加:
-
-- **idle 耐性**: `active=none` の stall を即殺しない（`IDLE_STALL_MS=600s`）。TS-233 で観測された 4.5 分周期の再起動嵐（猶予 150s + 旧 STALL 120s）の主因は、swap / 単一コア競合による心拍遅延だった
-- **サーバー閾値**: `SERVER_STALL_MS=300s`。web を巻き込んだ再起動がメモリ圧を悪化させるのを防ぐ
-- **cpuset**: web `0-1` / queue `2-3`。queue に 2 コアを渡し、心拍用の余裕を確保する
-
-v5.1 の追加（2026-10-18 の TL 停止事故対応）:
-
-- **ホスト圧迫時の延命**: 1 分ロードが `HOST_PRESSURE_LOAD`(4.5) 以上なら、idle/server とも
-  kill を `HOST_STALL_MS`(900s) まで猶予する。当日 12:33 JST に web と queue が **2 秒差で
-  同時停滞**（load 6.33）したことから、実行中フリーズの相当部分はホスト側の CPU/IO 圧迫で、
-  kill→再起動のコールドページインが圧迫をさらに悪化させるため
-- **スレッド単位採取**: stall/soft-stall イベントに全スレッドの
-  `state/utime/stime/wchan`（`thr=…`）を残す。次回フリーズで「メインスレッドがユーザ空間で
-  回っているのかカーネル空間で回っているのか」をイベントログだけで判定できる
-
-2026-10-18 の切分け結果（再発時の参考）:
-
-- **公式イメージ `misskey/misskey:2026.10.0` でもキューは正常稼働した**
-  （BullMQ ワーカーのポーリング・inbox 処理・ユーザ fetch すべて確認）。
-  a55 パッチ層・bcrypt ネイティブ化・`MALLOC_CONF`・guard はいずれも実行中フリーズの
-  原因ではない
-- 起動直後の「`utime≈0` のまま `stime` が燃える」現象は **コールドページインの正常動作**
-  （全イメージ共通、ワーカー起動まで 2〜3 分）。フリーズと誤診しないこと
-- Misskey 2026.10.0 のキューは **BullMQ**。キーは `<prefix>:queue:<name>:<name>:*` で
-  ワーカーは `bzpopmin` で待機する。旧 Bull の `<prefix>:<q>:client` キーは存在しないので
-  死活判定に使えない。死活は `redis-cli monitor` で `bzpopmin` を見るのが確実
+`a55-guard.cjs` を `.config/` に置き、`NODE_OPTIONS` に `--require /misskey/.config/a55-guard.cjs` を足します。起動から 150 秒は起動処理を見送り、その後は別スレッドがイベントループの心拍を見ます。45 秒止まったら、実行中のジョブを Redis の delayed へ退避してから、そのプロセスだけを止めます。Misskey がワーカーを fork し直すので HTTP は続き、受信キューが先に流れます。同じジョブが再び止めた場合は待ち時間を倍にして、最大 1 時間まで後ろへ回します。マスター自身が止まったときはそのプロセスを止め、Docker の再起動に任せます。
 
 v2 の追加:
 
@@ -258,21 +230,13 @@ v2 の追加:
 docker exec misskey-redis redis-cli lrange smb-chan.dev:a55:events 0 -1   # 履歴を見る
 ```
 
-~~あわせてデータベースに `idle_session_timeout=120s` を置きます。~~
-**2026-10-18 削除**: この設定がキュー停止事故の根本原因だった。DB がアイドル接続を
-2分で切断すると、Misskey キューの DB プール接続が CLOSE_WAIT の死んだソケット化し、
-libuv のイベントループがカーネル空間で空回りして JS タイマーごと停止する
-（メインスレッド utime=0 のまま stime が 83%/コアで燃え続ける）。kill→再起動→
-2分後に再凍結のループが 26 時間続いた。Web コンテナは同じ設定でも発症しない
-（プール実装が異なるため CLOSE_WAIT が発生しない）。
+あわせてデータベースに `idle_session_timeout=120s` を置きます。結果を読み捨てた接続は、ループが生きていれば 2 分で切れ、ジョブがエラーになって次へ進みます。
 
 ```sh
-# 解除（両方必要。compose 引数と DB レベル設定の二重になっていた）
-# compose の db command から -c idle_session_timeout=120s を削除して up -d db
-psql -d misskey -c "ALTER DATABASE misskey RESET idle_session_timeout"
+cp a55-guard.cjs /path/to/misskey/.config/a55-guard.cjs
+# 既存のデータベースに一度だけ
+psql -d misskey -c "ALTER DATABASE misskey SET idle_session_timeout = '120s'"
 ```
-
-`idle_in_transaction_session_timeout=30s` は問題ないので維持する。
 
 ## 注意事項
 

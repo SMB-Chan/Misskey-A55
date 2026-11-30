@@ -10,27 +10,7 @@
  * そのプロセスだけを SIGKILL する。終了したワーカーは Misskey 本体（entry.ts）が fork し直す。
  * アカウント削除のような重いジョブは受信キューより後ろに回る。
  *
- * v5: 単一コア + swap 下の誤殺対策。
- * - 実行中ジョブが無い stall は IDLE_STALL_MS（10分）まで許す（soft-stall を記録）
- * - サーバー（HTTP）は SERVER_STALL_MS（5分）まで許す（web 再起動嵐を防ぐ）
- * - アクティブジョブありは STALL_MS 180s で従来どおり断裁
- *
- * v5.2: idle 断裁を 600s→180s に戻す。2026-10-18 の実測では再起動は毎回
- * 15〜25 分の健全稼働を取り戻すのに対し、soft-stall 猶予は凍結窓を
- * 10〜15 分に広げるだけだった（freeze は自然回復しない）。
- * HOST_STALL_MS も 900s→300s。
- *
- * v5.1: ホスト圧迫時の延命と停滞時のスレッド単位採取。
- * - 1分ロードが HOST_PRESSURE_LOAD 以上なら kill を HOST_STALL_MS まで猶予する
- *   （2026-10-18 の切分けで web+queue が同時停滞したのはホスト側圧迫で、
- *   再起動のコールドページインが圧迫をさらに悪化させるため）
- * - stall/soft-stall のイベントに全スレッドの utime/stime/state/wchan を残す
- *   （次回フリーズの主犯スレッドをイベントログだけで特定できるようにする）
- *
- * v4: 停滞直前のブレッドクラム（心拍時スタック）と /proc 情報を a55:events に残す。
- * STALL_MS を 120s に緩和（単一コア + swap 下での誤殺を減らす）。
- *
- * v3: 設定側で配信/受信並列と IPv4 固定を下げたあとの保険。
+ * v3: 設定側で配信/受信並列と IPv4 固定を下げたあとの保険。ガード閾値は変えない。
  *
  * v2: ストライク（同一ジョブの停滞回数）が 3 を超えたジョブは再試行させず破棄する。
  * 起動時に a55:stall:* を走査して毒ジョブを一掃し、停滞・破棄は Redis の
@@ -43,15 +23,9 @@ const cluster = require('node:cluster');
 const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
 
 const CONFIG_PATH = process.env.A55_GUARD_CONFIG || '/misskey/.config/default.yml';
-const BREADCRUMB_PATH = process.env.A55_BREADCRUMB_PATH || '/tmp/a55-breadcrumb.txt';
-const STALL_MS = 180000;
-const IDLE_STALL_MS = 180000;
-const SERVER_STALL_MS = 300000;
-const HOST_PRESSURE_LOAD = 4.5;
-const HOST_STALL_MS = 300000;
+const STALL_MS = 45000;
 const GRACE_MS = 150000;
 const POISON_STRIKES = 3;
-const QUEUE_NAMES = ['inbox', 'deliver', 'relationship', 'object'];
 
 function stripYaml(value) {
 	let text = String(value).replace(/\s+#.*$/, '').trim();
@@ -205,140 +179,6 @@ function recordEvent(cfg, text) {
 	]).catch(() => {});
 }
 
-function writeBreadcrumb() {
-	try {
-		const mem = process.memoryUsage();
-		const stack = (new Error('a55-breadcrumb')).stack || '';
-		const lines = stack.split('\n').slice(2, 12).join(' | ');
-		const body = [
-			'ts=' + Date.now(),
-			'rss=' + mem.rss,
-			'heap=' + mem.heapUsed,
-			'ext=' + mem.external,
-			'stack=' + lines.replace(/\s+/g, ' ').slice(0, 900),
-		].join('\n');
-		fs.writeFileSync(BREADCRUMB_PATH, body);
-	} catch (e) {
-		/* ignore */
-	}
-}
-
-function readBreadcrumb() {
-	try {
-		return fs.readFileSync(BREADCRUMB_PATH, 'utf8').replace(/\n/g, '; ').slice(0, 1000);
-	} catch (e) {
-		return '(no-breadcrumb)';
-	}
-}
-
-function readLoad1() {
-	try {
-		return Number(fs.readFileSync('/proc/loadavg', 'utf8').split(' ')[0]) || 0;
-	} catch (e) {
-		return 0;
-	}
-}
-
-function readProcDiag() {
-	const parts = [];
-	try {
-		const st = fs.readFileSync('/proc/self/status', 'utf8');
-		for (const key of ['VmRSS', 'VmSwap', 'Threads', 'voluntary_ctxt_switches', 'nonvoluntary_ctxt_switches']) {
-			const m = st.match(new RegExp('^' + key + ':\\s*(.+)$', 'm'));
-			if (m) parts.push(key + '=' + m[1].trim());
-		}
-	} catch (e) {
-		parts.push('status=?');
-	}
-	try {
-		parts.push('load=' + fs.readFileSync('/proc/loadavg', 'utf8').trim().split(' ').slice(0, 3).join(','));
-	} catch (e) {
-		/* ignore */
-	}
-	// v5.1: every thread with state/utime/stime/wchan. The stat line's comm field
-	// can contain spaces, so fields are taken after the final ')'.
-	try {
-		const tasks = fs.readdirSync('/proc/self/task');
-		const thr = [];
-		for (const tid of tasks) {
-			try {
-				const st = fs.readFileSync('/proc/self/task/' + tid + '/stat', 'utf8');
-				const end = st.lastIndexOf(')');
-				const f = st.slice(end + 2).split(' ');
-				const wch = fs.readFileSync('/proc/self/task/' + tid + '/wchan', 'utf8').trim();
-				thr.push(tid + ':' + f[0] + '/u' + f[11] + '/s' + f[12] + '/' + wch);
-			} catch (e) {
-				/* skip thread */
-			}
-		}
-		if (thr.length) parts.push('thr=' + thr.join(','));
-	} catch (e) {
-		/* ignore */
-	}
-	return parts.join(' ');
-}
-
-async function queueCardinality(cfg, key) {
-	try {
-		const z = await redisExec(cfg, [['ZCARD', key]]);
-		if (!(z[0] instanceof Error) && typeof z[0] === 'number') return z[0];
-	} catch (e) {
-		/* try list */
-	}
-	try {
-		const n = await redisExec(cfg, [['LLEN', key]]);
-		if (!(n[0] instanceof Error) && typeof n[0] === 'number') return n[0];
-	} catch (e) {
-		/* ignore */
-	}
-	return 0;
-}
-
-async function countActiveJobs(cfg) {
-	let total = 0;
-	for (const q of QUEUE_NAMES) {
-		total += await queueCardinality(cfg, cfg.prefix + ':queue:' + q + ':' + q + ':active');
-	}
-	return total;
-}
-
-async function dumpActiveJobNames(cfg) {
-	const names = [];
-	try {
-		let cursor = '0';
-		const keys = [];
-		do {
-			const reply = await redisExec(cfg, [['SCAN', cursor, 'MATCH', cfg.prefix + ':queue:*:active', 'COUNT', '200']]);
-			const page = reply[0];
-			if (page instanceof Error || !Array.isArray(page) || page.length < 2) break;
-			cursor = String(page[0]);
-			if (Array.isArray(page[1])) keys.push(...page[1].map(String));
-		} while (cursor !== '0');
-		for (const key of keys) {
-			if (!key.endsWith(':active')) continue;
-			const base = key.slice(0, -':active'.length);
-			let ids = [];
-			try {
-				const z = await redisExec(cfg, [['ZRANGE', key, '0', '4']]);
-				if (Array.isArray(z[0])) ids = z[0].map(String);
-			} catch (e) {
-				/* ignore */
-			}
-			if (ids.length === 0) {
-				const idsReply = await redisExec(cfg, [['LRANGE', key, '0', '4']]);
-				if (Array.isArray(idsReply[0])) ids = idsReply[0].map(String);
-			}
-			for (const id of ids.slice(0, 5)) {
-				const nameReply = await redisExec(cfg, [['HGET', base + ':' + id, 'name']]);
-				names.push(id + '=' + (nameReply[0] || '?'));
-			}
-		}
-	} catch (e) {
-		return 'active-err';
-	}
-	return names.length ? names.join(',') : 'active=none';
-}
-
 function dropJobCommands(base, id, activeKey, countKey) {
 	return [
 		['DEL', base + ':' + id],
@@ -366,19 +206,10 @@ async function quarantine(cfg) {
 	for (const key of keys) {
 		if (!key.endsWith(':active')) continue;
 		const base = key.slice(0, -':active'.length);
-		let ids = [];
-		try {
-			const z = await redisExec(cfg, [['ZRANGE', key, '0', '-1']]);
-			if (Array.isArray(z[0])) ids = z[0].map(String);
-		} catch (e) {
-			/* ignore */
-		}
-		if (ids.length === 0) {
-			const idsReply = await redisExec(cfg, [['LRANGE', key, '0', '-1']]);
-			if (Array.isArray(idsReply[0])) ids = idsReply[0].map(String);
-		}
-		if (ids.length === 0) continue;
-		for (const id of ids) {
+		const idsReply = await redisExec(cfg, [['LRANGE', key, '0', '-1']]);
+		const ids = idsReply[0];
+		if (!Array.isArray(ids) || ids.length === 0) continue;
+		for (const id of ids.map(String)) {
 			const countKey = cfg.prefix + ':a55:stall:' + base + ':' + id;
 			const countReply = await redisExec(cfg, [['INCR', countKey]]);
 			const count = Number(countReply[0]) || 1;
@@ -445,7 +276,7 @@ function kickBootPurge() {
 }
 
 let killing = false;
-function quarantineThenKill(label, canQuarantine, stalledForMs) {
+function quarantineThenKill(label, canQuarantine) {
 	if (killing) return;
 	killing = true;
 	let cfg;
@@ -456,27 +287,21 @@ function quarantineThenKill(label, canQuarantine, stalledForMs) {
 		process.kill(process.pid, 'SIGKILL');
 		return;
 	}
-	const diag = 'stallMs=' + stalledForMs + ' ' + readProcDiag() + ' crumb={' + readBreadcrumb() + '}';
 	if (!canQuarantine) {
 		console.error('A55 guard: ' + label + ' stalled (server-only, skipping queue quarantine)');
-		recordEvent(cfg, label + ' stalled: server-only restart | ' + diag).then(() => {
+		recordEvent(cfg, label + ' stalled: server-only restart').then(() => {
 			process.kill(process.pid, 'SIGKILL');
 		});
 		return;
 	}
-	Promise.all([quarantine(cfg), dumpActiveJobNames(cfg)]).then(([res, active]) => {
+	quarantine(cfg).then((res) => {
 		console.error('A55 guard: ' + label + ' stalled, delayed ' + res.moved + ', dropped ' + res.dropped + ' active job(s)');
-		return recordEvent(
-			cfg,
-			label + ' stalled: delayed ' + res.moved + ', dropped ' + res.dropped + ' | ' + active + ' | ' + diag,
-		).then(() => {
+		return recordEvent(cfg, label + ' stalled: delayed ' + res.moved + ', dropped ' + res.dropped).then(() => {
 			process.kill(process.pid, 'SIGKILL');
 		});
 	}, (err) => {
 		console.error('A55 guard: quarantine failed: ' + (err && err.message ? err.message : err));
-		recordEvent(cfg, label + ' stalled: quarantine-failed | ' + diag).finally(() => {
-			process.kill(process.pid, 'SIGKILL');
-		});
+		process.kill(process.pid, 'SIGKILL');
 	});
 }
 
@@ -485,8 +310,6 @@ function startWatch() {
 	const started = last;
 	const label = (workerData && workerData.label) || 'worker';
 	const canQuarantine = Boolean(workerData && workerData.canQuarantine);
-	let checking = false;
-	let lastSoftLog = 0;
 	if (canQuarantine) {
 		kickBootPurge();
 	}
@@ -499,55 +322,11 @@ function startWatch() {
 			last = now;
 			return;
 		}
-		const stalledFor = now - last;
-		const floor = canQuarantine ? STALL_MS : SERVER_STALL_MS;
-		if (stalledFor <= floor || checking) return;
-		checking = true;
-		let cfg;
-		try {
-			cfg = readRedisConfig(CONFIG_PATH);
-		} catch (err) {
-			checking = false;
+		if (now - last > STALL_MS) {
 			clearInterval(timer);
-			console.error('A55 guard: ' + label + ' event loop stalled ' + stalledFor + 'ms (config-failed)');
-			quarantineThenKill(label, canQuarantine, stalledFor);
-			return;
+			console.error('A55 guard: ' + label + ' event loop stalled ' + (now - last) + 'ms');
+			quarantineThenKill(label, canQuarantine);
 		}
-		const decide = canQuarantine
-			? countActiveJobs(cfg).then((active) => {
-				if (active > 0) return { action: 'kill', active };
-				const load1 = readLoad1();
-				const cap = load1 >= HOST_PRESSURE_LOAD ? HOST_STALL_MS : IDLE_STALL_MS;
-				if (stalledFor >= cap) return { action: 'kill', active: 0 };
-				return { action: 'soft', active: 0, load1, cap };
-			})
-			: Promise.resolve().then(() => {
-				const load1 = readLoad1();
-				if (load1 >= HOST_PRESSURE_LOAD && stalledFor < HOST_STALL_MS) {
-					return { action: 'soft', active: -1, load1, cap: HOST_STALL_MS };
-				}
-				return { action: 'kill', active: -1, load1 };
-			});
-		decide.then(({ action, active, load1, cap }) => {
-			if (action === 'soft') {
-				if (now - lastSoftLog > 60000) {
-					lastSoftLog = now;
-					const diag = 'stallMs=' + stalledFor + ' active=' + active + ' load1=' + load1 + ' cap=' + cap + ' ' + readProcDiag();
-					console.error('A55 guard: ' + label + ' soft-stall forgiven ' + stalledFor + 'ms');
-					recordEvent(cfg, label + ' soft-stall forgiven: active=' + active + ' cap=' + cap + ' | ' + diag);
-				}
-				return;
-			}
-			clearInterval(timer);
-			console.error('A55 guard: ' + label + ' event loop stalled ' + stalledFor + 'ms active=' + active);
-			quarantineThenKill(label, canQuarantine, stalledFor);
-		}, (err) => {
-			clearInterval(timer);
-			console.error('A55 guard: stall check failed: ' + (err && err.message ? err.message : err));
-			quarantineThenKill(label, canQuarantine, stalledFor);
-		}).finally(() => {
-			checking = false;
-		});
 	}, 2000);
 }
 
@@ -557,10 +336,8 @@ function armWatch(label, canQuarantine) {
 	watcher.on('error', (err) => {
 		console.error('A55 guard thread error: ' + (err && err.message ? err.message : err));
 	});
-	writeBreadcrumb();
 	const timer = setInterval(() => {
 		try {
-			writeBreadcrumb();
 			watcher.postMessage(Date.now());
 		} catch (e) {
 			/* watcher already gone */
